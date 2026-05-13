@@ -191,7 +191,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     std::vector<common_sampler_ptr> smpls;
 
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT, n_seq)
         , params(params.draft)
     {
         auto * ctx_dft = this->params.ctx_dft;
@@ -265,7 +265,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
@@ -403,7 +403,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             const common_params_speculative & /*params*/,
             const llama_tokens & /*prompt_tgt*/,
             llama_token /*id_last*/,
-            llama_tokens & /*draft_tokens*/) override {
+            llama_tokens & /*draft_tokens*/) {
         // TODO: implement
     }
 
@@ -548,11 +548,18 @@ struct common_speculative_state_mtp : public common_speculative_impl {
         }
     }
 
+    // process(): no-op for our per-slot MTP path. server-context dispatches
+    // via draft() directly through tree-spec/linear paths. Upstream's
+    // common_speculative_process() flow does not drive this state.
+    bool process(const llama_batch & /*batch*/) override {
+        return true;
+    }
+
     void draft(
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
-            llama_tokens & draft_tokens) override {
+            llama_tokens & draft_tokens) {
         GGML_UNUSED(prompt_tgt);
         draft_tokens.clear();
 
@@ -958,7 +965,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             const common_params_speculative & /*params*/,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
-            llama_tokens & result) override {
+            llama_tokens & result) {
         result = common_ngram_simple_draft(config, prompt_tgt, id_last);
     }
 
@@ -1005,7 +1012,7 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
             const common_params_speculative & /*params*/,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
-            llama_tokens & result) override {
+            llama_tokens & result) {
         if (!config.empty()) {
             common_ngram_map_draft(config[0], prompt_tgt, id_last, result);
         }
@@ -1159,7 +1166,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
-            llama_tokens & result) override {
+            llama_tokens & result) {
         // use seq_id=0 (single-slot); fill dparams compatible shim
         common_speculative_draft_params dp;
         dp.id_last = id_last;
@@ -1318,7 +1325,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             const common_params_speculative & params,
             const llama_tokens & prompt_tgt,
             llama_token id_last,
-            llama_tokens & result) override {
+            llama_tokens & result) {
         common_speculative_draft_params dp;
         dp.id_last = id_last;
         dp.n_past  = (llama_pos) prompt_tgt.size();

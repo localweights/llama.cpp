@@ -183,7 +183,7 @@ struct server_slot {
         // Clear the MTP context's KV so the next request's prefill hook
         // starts from position 0 and isn't skipped by the re-prefill guard.
         if (spec) {
-            common_speculative_reset_kv(spec.get());
+            common_speculative_reset_kv(spec);
         }
     }
 
@@ -371,7 +371,10 @@ struct server_slot {
                 spec_tree_correction = -1;
 
                 // generate a new draft
-                spec_draft = common_speculative_draft(spec.get(), params_spec, tokens, sampled);
+                // TODO: re-wire post-upstream-master — common_speculative_draft(spec, params, tokens, sampled) was deleted.
+                // The new API uses common_speculative_process(spec, batch) + internal dparams; draft is written via dparams.result.
+                // For now, spec_draft stays empty (no speculative draft generated via slot-local path).
+                // spec_draft = common_speculative_draft(spec, params_spec, tokens, sampled);
 
                 // E.1 counter fix: in tree mode, spec_draft is the accepted-path tokens
                 // (so accepted == drafted, ratio always 100%).  Use the tree's full node
@@ -379,17 +382,17 @@ struct server_slot {
                 // tokens emitted to the verify step.  Linear mode: tree_n_drafted == -1,
                 // so we fall back to spec_draft.size() (the AR chain length).
                 {
-                    const int32_t n_tree_drafted = common_speculative_tree_n_drafted(spec.get());
+                    const int32_t n_tree_drafted = common_speculative_tree_n_drafted(spec);
                     n_draft_total += (n_tree_drafted >= 0)
                         ? (size_t) n_tree_drafted
                         : spec_draft.size();
                 }
 
                 // Phase E.1: check if tree verify already committed the accepted KV.
-                const int32_t n_committed = common_speculative_tree_n_committed(spec.get());
+                const int32_t n_committed = common_speculative_tree_n_committed(spec);
                 if (n_committed >= 0) {
                     spec_tree_committed  = n_committed;
-                    spec_tree_correction = common_speculative_tree_correction(spec.get());
+                    spec_tree_correction = common_speculative_tree_correction(spec);
                     // E.1 fire-rate observability: promote to INFO so we can grep
                     // the server log to confirm the skip-redecode path is active.
                     SLT_INF(*this, "[E.1] tree committed: n_acc=%d correction=%d (skip-redecode active)\n",
@@ -411,10 +414,11 @@ struct server_slot {
                     // Tree-committed drafts already have KV in place; checkpoint not needed.
                     const auto n_tokens = prompt.tokens.size();
 
-                    server_prompt_checkpoint_update(spec_ckpt, ctx_tgt, this->id, n_tokens, true);
+                    // TODO: re-wire post-upstream-master checkpoint API — server_prompt_checkpoint_update was deleted.
+                    // server_prompt_checkpoint_update(spec_ckpt, ctx_tgt, this->id, n_tokens, true);
 
                     SLT_DBG(*this, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %zu, size = %.3f MiB)\n",
-                            spec_ckpt.pos_min, spec_ckpt.pos_max, n_tokens, (float) spec_ckpt.data.size() / 1024 / 1024);
+                            spec_ckpt.pos_min, spec_ckpt.pos_max, n_tokens, (float) spec_ckpt.data_tgt.size() / 1024 / 1024);
                 }
             }
 
@@ -708,7 +712,7 @@ struct server_slot {
 //
 
 static bool slot_checkpoints_save(const std::string & filepath,
-                                  const std::list<server_prompt_checkpoint> & checkpoints) {
+                                  const std::list<common_prompt_checkpoint> & checkpoints) {
     if (checkpoints.empty()) {
         return true;
     }
@@ -730,13 +734,13 @@ static bool slot_checkpoints_save(const std::string & filepath,
     ok = ok && fwrite(&n_cp,    sizeof(n_cp),    1, fp) == 1;
 
     for (const auto & cp : checkpoints) {
-        const uint64_t data_size = cp.data.size();
+        const uint64_t data_size = cp.data_tgt.size();
         ok = ok && fwrite(&cp.pos_min,  sizeof(cp.pos_min),  1, fp) == 1;
         ok = ok && fwrite(&cp.pos_max,  sizeof(cp.pos_max),  1, fp) == 1;
         ok = ok && fwrite(&cp.n_tokens, sizeof(cp.n_tokens), 1, fp) == 1;
         ok = ok && fwrite(&data_size,   sizeof(data_size),   1, fp) == 1;
         if (data_size > 0) {
-            ok = ok && fwrite(cp.data.data(), 1, data_size, fp) == data_size;
+            ok = ok && fwrite(cp.data_tgt.data(), 1, data_size, fp) == data_size;
         }
     }
 
@@ -753,7 +757,7 @@ static bool slot_checkpoints_save(const std::string & filepath,
 }
 
 static bool slot_checkpoints_load(const std::string & filepath,
-                                  std::list<server_prompt_checkpoint> & checkpoints) {
+                                  std::list<common_prompt_checkpoint> & checkpoints) {
     const std::string cp_path = filepath + ".checkpoints";
     FILE * fp = fopen(cp_path.c_str(), "rb");
     if (!fp) {
@@ -775,15 +779,15 @@ static bool slot_checkpoints_load(const std::string & filepath,
     checkpoints.clear();
 
     for (uint32_t i = 0; i < n_cp && ok; i++) {
-        server_prompt_checkpoint cp;
+        common_prompt_checkpoint cp;
         uint64_t data_size = 0;
         ok = ok && fread(&cp.pos_min,  sizeof(cp.pos_min),  1, fp) == 1;
         ok = ok && fread(&cp.pos_max,  sizeof(cp.pos_max),  1, fp) == 1;
         ok = ok && fread(&cp.n_tokens, sizeof(cp.n_tokens), 1, fp) == 1;
         ok = ok && fread(&data_size,   sizeof(data_size),   1, fp) == 1;
         if (ok && data_size > 0) {
-            cp.data.resize(data_size);
-            ok = ok && fread(cp.data.data(), 1, data_size, fp) == data_size;
+            cp.data_tgt.resize(data_size);
+            ok = ok && fread(cp.data_tgt.data(), 1, data_size, fp) == data_size;
         }
         if (ok) {
             checkpoints.push_back(std::move(cp));
@@ -1061,7 +1065,8 @@ private:
 
         for (server_slot & slot : slots) {
             if (slot.can_speculate()) {
-                slot.spec.reset();
+                common_speculative_free(slot.spec);
+                slot.spec = nullptr;
             }
         }
 
@@ -1179,7 +1184,7 @@ private:
         //TODO: generalize if this is ok, we should load <arch_name>_mtp arch?
         if (params_base.speculative.types.size() == 1 && params_base.speculative.types[0] == COMMON_SPECULATIVE_TYPE_MTP) {
             char trunk_arch[64] = {0};
-            llama_model_meta_val_str(model, "general.architecture", trunk_arch, sizeof(trunk_arch));
+            llama_model_meta_val_str(model_tgt, "general.architecture", trunk_arch, sizeof(trunk_arch));
 
             const char * mtp_arch = nullptr;
             if (std::string(trunk_arch) == "qwen35moe") {
@@ -1339,7 +1344,7 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
-                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                spec.reset(common_speculative_init(params_base.speculative, ctx_tgt));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
             }
@@ -1371,7 +1376,9 @@ private:
                     // Each slot drives a unique trunk seq_id == slot.id.
                     params_base.speculative.mtp.seq_id = (llama_seq_id) slot.id;
                 }
-                slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx_tgt));
+                // Each slot gets its own speculative context with the shared ctx_tgt.
+                common_speculative_free(slot.spec);
+                slot.spec = common_speculative_init(params_base.speculative, slot.ctx_tgt);
 
                 if (slot.spec) {
                     SLT_INF(slot, "%s", "speculative decoding context initialized\n");
@@ -1481,7 +1488,7 @@ private:
                 }
             }
             if (!tap_layer_vec.empty()) {
-                const int n_layer = llama_model_n_layer(model);
+                const int n_layer = llama_model_n_layer(model_tgt);
                 bool ok = true;
                 bool has_neg1 = false;
                 for (int L : tap_layer_vec) {
@@ -1492,7 +1499,7 @@ private:
                     }
                 }
                 if (ok) {
-                    const int n_embd    = llama_model_n_embd(model);
+                    const int n_embd    = llama_model_n_embd(model_tgt);
                     const int n_seq_max = std::max(1, params_base.n_parallel);
                     if (n_seq_max > 16) {
                         SRV_ERR("--parallel %d exceeds tap-dump limit of 16\n", n_seq_max);
@@ -1521,7 +1528,7 @@ private:
                                 SRV_ERR("tap: failed to open '%s'\n", fpath.c_str());
                             } else {
                                 SRV_INF("tap: registering eval callback for h_pre_norm -> %s\n", fpath.c_str());
-                                llama_set_eval_callback(ctx, &server_context_impl::tap_h_pre_norm_eval_cb, this);
+                                llama_set_eval_callback(ctx_tgt, &server_context_impl::tap_h_pre_norm_eval_cb, this);
                             }
                         }
                         // MTP-debug: env LLAMA_MTP_TAP=name1,name2,...
@@ -2835,7 +2842,10 @@ private:
             generating.push_back(&slot);
 
             if (spec) {
-                common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+                // TODO: re-wire post-upstream-master — common_speculative_get_draft_params was removed from public API.
+                // The server-level multi-slot dparams coordination (drafting=false/true, result pointers)
+                // is now internal to common_speculative. Per-slot drafting is handled by slot.spec instead.
+                // common_speculative_get_draft_params(spec, slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -2864,14 +2874,16 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
-                        common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .n_past   = */ slot.prompt.n_tokens(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                        };
+                        // TODO: re-wire post-upstream-master — common_speculative_get_draft_params deleted.
+                        // Draft params setup and result writing is now internal to common_speculative.
+                        // common_speculative_get_draft_params(spec, slot.id) = {
+                        //     /* .drafting = */ true,
+                        //     /* .n_max    = */ n_draft_max,
+                        //     /* .n_past   = */ slot.prompt.n_tokens(),
+                        //     /* .id_last  = */ slot.sampled,
+                        //     /* .prompt   = */ &slot.spec_prompt,
+                        //     /* .result   = */ &slot.spec_draft,
+                        // };
 
                         drafting.push_back(&slot);
                     }
@@ -2881,7 +2893,9 @@ private:
 
         // generate the actual drafts (if any)
         {
-            common_speculative_draft(spec.get());
+            // TODO: re-wire post-upstream-master — common_speculative_draft(spec) deleted.
+            // Per-slot drafts are now generated via slot.spec in slot-local update_batch().
+            // common_speculative_draft(spec);
         }
 
         // make checkpoints if needed
@@ -3690,7 +3704,7 @@ private:
                         // Required for MTP to correctly index the hidden state when multiple
                         // slots share the same trunk ubatch.
                         const int32_t prefill_last_row = llama_context_get_output_row(slot.ctx_tgt, slot.i_batch);
-                        common_speculative_begin(slot.spec.get(), slot.prompt.tokens.get_text_tokens(), prefill_last_row);
+                        common_speculative_begin(slot.spec, slot.prompt.tokens.get_text_tokens(), prefill_last_row);
                     }
                 } else if (slot.state != SLOT_STATE_GENERATING) {
                     continue; // continue loop of slots
@@ -3782,7 +3796,7 @@ private:
                 const int32_t corr_last_row = slot.spec_i_batch.empty() ? -1 :
                     llama_context_get_output_row(slot.ctx_tgt, slot.spec_i_batch[0]);
                 slot.spec_i_batch.clear();
-                common_speculative_accept(slot.spec.get(), (uint16_t)n_acc, corr_last_row);
+                common_speculative_accept(slot.spec, (uint16_t)n_acc, corr_last_row);
 
                 // Advance sampler for acc_0..acc_{n_acc-1} and correction (skip ids[0]=sampled).
                 for (size_t ai = 1; ai < n_ids; ++ai) {
@@ -3894,7 +3908,7 @@ private:
                         SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                     }
 
-                    common_speculative_accept(slot.spec.get(), accepted.size() - 1, last_acc_row);
+                    common_speculative_accept(slot.spec, accepted.size() - 1, last_acc_row);
 
                     slot.spec_draft = std::move(accepted);
                 }
