@@ -38,6 +38,9 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -1587,6 +1590,15 @@ llama_model::~llama_model() {
     }
 }
 
+llama_model::ple_disk_stream::~ple_disk_stream() {
+#ifndef _WIN32
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+#endif
+}
+
 void llama_model_base::load_stats(llama_model_loader & ml) {
     pimpl->n_elements = ml.n_elements;
     pimpl->n_bytes = ml.n_bytes;
@@ -2074,6 +2086,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+                if (!ml.mappings.at(idx)) {
+                    continue;
+                }
                 // map the mmap regions that contain the tensors of this context
                 // this is important for metal with apple silicon: a backend buffer pins everything it
                 //     wraps, so the regions owned by the other contexts (lazy tensors read on demand
@@ -2182,6 +2197,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+            if (!ml.mappings[idx]) {
+                continue;
+            }
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }

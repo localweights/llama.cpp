@@ -916,6 +916,17 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
 
+    struct ple_disk_stream {
+        bool      enabled     = false;
+        int       fd          = -1;
+        uint64_t  data_offset = 0;
+        ggml_type type        = GGML_TYPE_COUNT;
+        int64_t   ne0         = 0;
+        int64_t   ne1         = 0;
+        size_t    row_bytes   = 0;
+        ~ple_disk_stream();
+    } ple_stream;
+
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;
 

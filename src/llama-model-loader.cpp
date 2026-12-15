@@ -10,6 +10,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -1598,6 +1599,12 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
 
+            if (skip_mmap_files.count(idx)) {
+                mappings.emplace_back(nullptr);
+                mmaps_used.emplace_back(0, 0);
+                continue;
+            }
+
             bool is_numa = false;
 
             auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -1609,7 +1616,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            const char * no_prefetch_env = std::getenv("LLAMA_MMAP_NO_PREFETCH");
+            const bool no_prefetch = no_prefetch_env && no_prefetch_env[0] != '\0' && no_prefetch_env[0] != '0';
+            const size_t prefetch_size = (prefetch && use_mmap && !no_prefetch) ? -1 : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -2048,6 +2057,9 @@ bool llama_model_loader::load_all_data(
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
+                if (!mapping) {
+                    continue;
+                }
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());

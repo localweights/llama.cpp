@@ -1,0 +1,563 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index d076412..797574e 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <regex>
+@@ -1598,6 +1599,12 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+         for (uint32_t idx = 0; idx < files.size(); idx++) {
+             const auto & file = files[idx];
+ 
++            if (skip_mmap_files.count(idx)) {
++                mappings.emplace_back(nullptr);
++                mmaps_used.emplace_back(0, 0);
++                continue;
++            }
++
+             bool is_numa = false;
+ 
+             auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+@@ -1609,7 +1616,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+                 }
+             }
+ 
+-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
++            const char * no_prefetch_env = std::getenv("LLAMA_MMAP_NO_PREFETCH");
++            const bool no_prefetch = no_prefetch_env && no_prefetch_env[0] != '\0' && no_prefetch_env[0] != '0';
++            const size_t prefetch_size = (prefetch && use_mmap && !no_prefetch) ? -1 : 0;
+ 
+             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+                     lazy.for_file(idx));
+@@ -2048,6 +2057,9 @@ bool llama_model_loader::load_all_data(
+             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+                 const auto & mmap_used = mmaps_used.at(idx);
+                 auto & mapping = mappings.at(idx);
++                if (!mapping) {
++                    continue;
++                }
+                 mapping->unmap_fragment(0, mmap_used.first);
+                 if (mmap_used.second != 0) {
+                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db739..b447323 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -15,6 +15,7 @@
+ #include <set>
+ #include <stdexcept>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ // lists of buffer types used for each layer
+ using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
+@@ -116,6 +117,8 @@ struct llama_model_loader {
+         std::set<std::string>                  tensors;
+     } lazy;
+ 
++    std::unordered_set<uint32_t> skip_mmap_files;
++
+     llama_files files;
+     llama_ftype ftype;
+     llama_fver  fver;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 0cc4421..95c5ae8 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -38,6 +38,9 @@
+ #include <regex>
+ #include <sstream>
+ #include <stdexcept>
++#ifndef _WIN32
++#include <unistd.h>
++#endif
+ #include <string>
+ #include <vector>
+ 
+@@ -1587,6 +1590,15 @@ llama_model::~llama_model() {
+     }
+ }
+ 
++llama_model::ple_disk_stream::~ple_disk_stream() {
++#ifndef _WIN32
++    if (fd >= 0) {
++        ::close(fd);
++        fd = -1;
++    }
++#endif
++}
++
+ void llama_model_base::load_stats(llama_model_loader & ml) {
+     pimpl->n_elements = ml.n_elements;
+     pimpl->n_bytes = ml.n_bytes;
+@@ -2074,6 +2086,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+             const size_t max_size = ggml_get_max_tensor_size(ctx);
+ 
+             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
++                if (!ml.mappings.at(idx)) {
++                    continue;
++                }
+                 // map the mmap regions that contain the tensors of this context
+                 // this is important for metal with apple silicon: a backend buffer pins everything it
+                 //     wraps, so the regions owned by the other contexts (lazy tensors read on demand
+@@ -2182,6 +2197,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     if (use_mmap_buffer) {
+         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
++            if (!ml.mappings[idx]) {
++                continue;
++            }
+             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
+         }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 17d2c03..0b2dc14 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -916,6 +916,17 @@ struct llama_model {
+     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
+     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+ 
++    struct ple_disk_stream {
++        bool      enabled     = false;
++        int       fd          = -1;
++        uint64_t  data_offset = 0;
++        ggml_type type        = GGML_TYPE_COUNT;
++        int64_t   ne0         = 0;
++        int64_t   ne1         = 0;
++        size_t    row_bytes   = 0;
++        ~ple_disk_stream();
++    } ple_stream;
++
+     // limite value embeddings
+     struct ggml_tensor * value_embd = nullptr;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f8b5b05..b62b556 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,8 +4,20 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cerrno>
+ #include <cinttypes>
++#include <condition_variable>
++#include <cstdlib>
+ #include <cstring>
++#include <exception>
++#include <mutex>
++#include <thread>
++#include <vector>
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -210,7 +222,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+ 
+         // the converter pads the table; a model synthesised from metadata has no tensor to ask
+         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+-        if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
++        const auto * ple_w = ml.get_weight(ple_name.c_str());
++        if (ple_w) {
+             if (ple_w->tensor->ne[1] < ple_rows) {
+                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
+                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
+@@ -218,8 +231,57 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             ple_rows = ple_w->tensor->ne[1];
+         }
+ 
+-        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
++        const char * ple_stream_env = std::getenv("LLAMA_PLE_DISK_STREAM");
++        const bool use_ple_stream = ple_stream_env && ple_stream_env[0] != '\0' && ple_stream_env[0] != '0';
++        if (use_ple_stream && ple_w != nullptr) {
++            ml.n_created++;
++            ml.size_data -= ggml_nbytes(ple_w->tensor);
++            per_layer_tok_embd = nullptr;
++
++            size_t file_tensor_count = 0;
++            for (const auto & kv : ml.weights_map) {
++                if (kv.second.idx == ple_w->idx) {
++                    file_tensor_count++;
++                    if (file_tensor_count > 1) {
++                        break;
++                    }
++                }
++            }
++            if (file_tensor_count == 1) {
++                ml.skip_mmap_files.insert(ple_w->idx);
++            }
++
++            ple_stream.enabled     = true;
++            ple_stream.data_offset = ple_w->offs;
++            ple_stream.type        = ple_w->tensor->type;
++            ple_stream.ne0         = ple_w->tensor->ne[0];
++            ple_stream.ne1         = ple_w->tensor->ne[1];
++            ple_stream.row_bytes   = ggml_row_size(ple_w->tensor->type, ple_w->tensor->ne[0]);
++
++            if (!ml.no_alloc) {
++#ifndef _WIN32
++                const std::string & ple_path = ml.files.at(ple_w->idx)->path();
++                int fd = ::open(ple_path.c_str(), O_RDONLY);
++                if (fd < 0) {
++                    throw std::runtime_error(format("failed to open PLE file '%s': %s", ple_path.c_str(), std::strerror(errno)));
++                }
++#ifdef F_NOCACHE
++                (void) ::fcntl(fd, F_NOCACHE, 1);
++#endif
++#ifdef F_RDAHEAD
++                (void) ::fcntl(fd, F_RDAHEAD, 0);
++#endif
++                ple_stream.fd = fd;
++                LLAMA_LOG_INFO("%s: PLE '%s' disk-streaming via F_NOCACHE pread (0 MiB RAM/mmap, %" PRId64 " rows, %zu B/row, type=%s)\n",
++                               __func__, ple_name.c_str(), ple_stream.ne1, ple_stream.row_bytes, ggml_type_name(ple_stream.type));
++#else
++                throw std::runtime_error("LLAMA_PLE_DISK_STREAM is not supported on Windows");
++#endif
++            }
++        } else {
++            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
++                                               { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
++        }
+         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
+         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
+         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+@@ -1562,6 +1624,258 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
+ // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
+ 
++#ifndef _WIN32
++namespace {
++
++struct ple_pread_pool {
++    static constexpr size_t MAX_WORKERS = 8;
++
++    ple_pread_pool() {
++        const char * cache_env = std::getenv("LLAMA_PLE_CACHE_MB");
++        if (cache_env && cache_env[0] != '\0') {
++            char * end = nullptr;
++            unsigned long mb = std::strtoul(cache_env, &end, 10);
++            if (end != cache_env && *end == '\0' && mb > 0) {
++                cache_budget_bytes = (size_t) mb * 1024ULL * 1024ULL;
++            }
++        }
++        workers.reserve(MAX_WORKERS);
++        for (size_t i = 0; i < MAX_WORKERS; ++i) {
++            workers.emplace_back([this]() { worker_loop(); });
++        }
++    }
++
++    ~ple_pread_pool() {
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            stop = true;
++        }
++        cv_work.notify_all();
++        for (auto & t : workers) {
++            if (t.joinable()) {
++                t.join();
++            }
++        }
++    }
++
++    static ple_pread_pool & instance() {
++        static ple_pread_pool pool;
++        return pool;
++    }
++
++    void gather(const llama_model::ple_disk_stream & stream, const int32_t * rows, size_t n_rows, float * dst) {
++        if (n_rows == 0) {
++            return;
++        }
++        if (stream.fd < 0) {
++            throw std::runtime_error("PLE disk stream file descriptor is not open");
++        }
++
++        const ggml_type_traits * traits = ggml_get_type_traits(stream.type);
++        if (stream.type != GGML_TYPE_F32 && (!traits || !traits->to_float)) {
++            throw std::runtime_error(format("PLE disk stream does not support type %s", ggml_type_name(stream.type)));
++        }
++
++        std::call_once(cache_init_once, [&]() {
++            if (cache_budget_bytes > 0 && stream.row_bytes > 0) {
++                const size_t entry_stride = sizeof(int32_t) + stream.row_bytes;
++                size_t slots = cache_budget_bytes / entry_stride;
++                if (slots > 0) {
++                    size_t pow2 = 1;
++                    while ((pow2 << 1) <= slots) {
++                        pow2 <<= 1;
++                    }
++                    cache_slots = pow2;
++                    cache_keys.assign(cache_slots, -1);
++                    cache_data.resize(cache_slots * stream.row_bytes);
++                }
++            }
++        });
++
++        std::lock_guard<std::mutex> call_lock(call_mtx);
++
++        cur_stream = &stream;
++        cur_traits = traits;
++        cur_rows   = rows;
++        cur_n_rows = n_rows;
++        cur_dst    = dst;
++        next_idx.store(0, std::memory_order_relaxed);
++        first_err  = nullptr;
++
++        const size_t active = std::min(MAX_WORKERS, n_rows);
++        if (active <= 1) {
++            process_range(stream, traits, rows, n_rows, dst);
++            return;
++        }
++
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            cur_gen++;
++            cur_active = active;
++            done_count = 0;
++        }
++        cv_work.notify_all();
++
++        std::unique_lock<std::mutex> lock(mtx);
++        cv_done.wait(lock, [&]() { return done_count == cur_active; });
++        if (first_err) {
++            std::exception_ptr err = first_err;
++            first_err = nullptr;
++            std::rethrow_exception(err);
++        }
++    }
++
++private:
++    static void pread_exact(int fd, void * buf, size_t nbytes, off_t offset) {
++        uint8_t * p = static_cast<uint8_t *>(buf);
++        size_t done = 0;
++        while (done < nbytes) {
++            ssize_t r = ::pread(fd, p + done, nbytes - done, offset + (off_t) done);
++            if (r < 0) {
++                if (errno == EINTR) {
++                    continue;
++                }
++                throw std::runtime_error(format("PLE pread failed at offset %lld: %s",
++                                                (long long) (offset + (off_t) done), std::strerror(errno)));
++            }
++            if (r == 0) {
++                throw std::runtime_error(format("PLE pread unexpected EOF at offset %lld",
++                                                (long long) (offset + (off_t) done)));
++            }
++            done += (size_t) r;
++        }
++    }
++
++    void read_and_dequant_row(
++            const llama_model::ple_disk_stream & stream,
++            const ggml_type_traits * traits,
++            int32_t row_id,
++            std::vector<uint8_t> & scratch,
++            float * out) {
++        if (row_id < 0 || row_id >= stream.ne1) {
++            throw std::runtime_error(format("PLE row index %d out of range [0, %" PRId64 ")", row_id, stream.ne1));
++        }
++
++        if (cache_slots > 0) {
++            const size_t slot = (size_t) row_id & (cache_slots - 1);
++            std::lock_guard<std::mutex> clock(cache_mtx);
++            if (cache_keys[slot] == row_id) {
++                const uint8_t * cached = cache_data.data() + slot * stream.row_bytes;
++                if (stream.type == GGML_TYPE_F32) {
++                    std::memcpy(out, cached, stream.row_bytes);
++                } else {
++                    traits->to_float(cached, out, stream.ne0);
++                }
++                return;
++            }
++        }
++
++        const off_t off = (off_t) (stream.data_offset + (uint64_t) row_id * stream.row_bytes);
++        if (stream.type == GGML_TYPE_F32) {
++            pread_exact(stream.fd, out, stream.row_bytes, off);
++            if (cache_slots > 0) {
++                const size_t slot = (size_t) row_id & (cache_slots - 1);
++                std::lock_guard<std::mutex> clock(cache_mtx);
++                cache_keys[slot] = row_id;
++                std::memcpy(cache_data.data() + slot * stream.row_bytes, out, stream.row_bytes);
++            }
++            return;
++        }
++
++        scratch.resize(stream.row_bytes);
++        pread_exact(stream.fd, scratch.data(), stream.row_bytes, off);
++        traits->to_float(scratch.data(), out, stream.ne0);
++
++        if (cache_slots > 0) {
++            const size_t slot = (size_t) row_id & (cache_slots - 1);
++            std::lock_guard<std::mutex> clock(cache_mtx);
++            cache_keys[slot] = row_id;
++            std::memcpy(cache_data.data() + slot * stream.row_bytes, scratch.data(), stream.row_bytes);
++        }
++    }
++
++    void process_range(
++            const llama_model::ple_disk_stream & stream,
++            const ggml_type_traits * traits,
++            const int32_t * rows,
++            size_t n_rows,
++            float * dst) {
++        std::vector<uint8_t> scratch;
++        for (size_t i = 0; i < n_rows; ++i) {
++            read_and_dequant_row(stream, traits, rows[i], scratch, dst + i * (size_t) stream.ne0);
++        }
++    }
++
++    void worker_loop() {
++        uint64_t seen_gen = 0;
++        std::vector<uint8_t> scratch;
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lock(mtx);
++                cv_work.wait(lock, [&]() { return stop || cur_gen != seen_gen; });
++                if (stop) {
++                    return;
++                }
++                seen_gen = cur_gen;
++            }
++
++            try {
++                for (;;) {
++                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
++                    if (i >= cur_n_rows) {
++                        break;
++                    }
++                    read_and_dequant_row(*cur_stream, cur_traits, cur_rows[i], scratch,
++                                         cur_dst + i * (size_t) cur_stream->ne0);
++                }
++            } catch (...) {
++                std::lock_guard<std::mutex> lock(err_mtx);
++                if (!first_err) {
++                    first_err = std::current_exception();
++                }
++            }
++
++            {
++                std::lock_guard<std::mutex> lock(mtx);
++                done_count++;
++                if (done_count == cur_active) {
++                    cv_done.notify_one();
++                }
++            }
++        }
++    }
++
++    std::mutex call_mtx;
++    std::mutex mtx;
++    std::mutex err_mtx;
++    std::condition_variable cv_work;
++    std::condition_variable cv_done;
++    std::vector<std::thread> workers;
++
++    bool     stop       = false;
++    uint64_t cur_gen    = 0;
++    size_t   cur_active = 0;
++    size_t   done_count = 0;
++
++    const llama_model::ple_disk_stream * cur_stream = nullptr;
++    const ggml_type_traits             * cur_traits = nullptr;
++    const int32_t                      * cur_rows   = nullptr;
++    size_t                               cur_n_rows = 0;
++    float                              * cur_dst    = nullptr;
++    std::atomic<size_t>                  next_idx{0};
++    std::exception_ptr                   first_err;
++
++    std::once_flag       cache_init_once;
++    std::mutex           cache_mtx;
++    size_t               cache_budget_bytes = 0;
++    size_t               cache_slots        = 0;
++    std::vector<int32_t> cache_keys;
++    std::vector<uint8_t> cache_data;
++};
++
++} // namespace
++#endif
++
+ class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
+ public:
+     llm_graph_input_qwen4exp_ple(const llama_model & model,
+@@ -1572,10 +1886,15 @@ public:
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
+-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
++        const int64_t n_expected = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
++        if (emb != nullptr) {
++            return emb->ne[1] == n_expected;
++        }
++        return rows != nullptr && rows->ne[0] == n_expected;
+     }
+ 
+     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
++    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens] (disk-stream mode)
+ 
+     const llama_model & model;
+ 
+@@ -1584,6 +1903,7 @@ public:
+ 
+     // scratch, reused across set_input() calls
+     std::vector<llama_token> prev;
++    std::vector<float>       f32_buf;
+ };
+ 
+ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1659,6 +1979,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+         }
+     }
+ 
++    if (emb != nullptr) {
++#ifndef _WIN32
++        f32_buf.resize(idx.size() * (size_t) model.hparams.ple_head_dim);
++        ple_pread_pool::instance().gather(model.ple_stream, idx.data(), idx.size(), f32_buf.data());
++        ggml_backend_tensor_set(emb, f32_buf.data(), 0, f32_buf.size() * sizeof(float));
++#endif
++        return;
++    }
++
+     {
+         ggml_tensor * ple = model.per_layer_tok_embd;
+ 
+@@ -1719,13 +2048,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+     // the attention cells see every ubatch regardless of the layer types
+     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+ 
+-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+-    ggml_set_input(ple_inp->rows);
+-    ggml_tensor * rows = ple_inp->rows;
+-    res->add_input(std::move(ple_inp));
++    ggml_tensor * emb = nullptr;
++    if (model.ple_stream.enabled) {
++        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
++        ggml_set_input(ple_inp->emb);
++        emb = ple_inp->emb;
++        res->add_input(std::move(ple_inp));
++    } else {
++        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
++        ggml_set_input(ple_inp->rows);
++        ggml_tensor * rows = ple_inp->rows;
++        res->add_input(std::move(ple_inp));
++
++        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
++        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
++    }
+ 
+-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+     if (model.per_layer_tok_embd_s) {
+         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+     }
