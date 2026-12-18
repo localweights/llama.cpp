@@ -186,6 +186,7 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
     // Must be set before output_norm so the MTP graph receives the raw hidden
     // state h_{N-1} rather than the normed version.
     if (hparams.nextn_predict_layers > 0) {
+        ggml_set_output(cur);
         cb(cur, "h_pre_norm", -1);
         res->t_h_pre_norm = cur;
     }

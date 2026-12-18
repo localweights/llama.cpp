@@ -840,6 +840,12 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs() {
+    if (t_h_pre_norm != nullptr) {
+        ggml_set_output(t_h_pre_norm);
+    }
+    if (t_mtp_out != nullptr) {
+        ggml_set_output(t_mtp_out);
+    }
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }
